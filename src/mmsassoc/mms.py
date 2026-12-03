@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 KINDS = ("initiate", "confirmed", "response", "release", "abort")
 ORDER = ("read", "write", "control", "report", "file")
-DECIMAL = re.compile(r"[0-9]+\Z")
+DECIMAL = re.compile(r"(?:0|[1-9][0-9]*)\Z")
 VARIABLE = re.compile(r"[A-Za-z][A-Za-z0-9]*/[A-Za-z][A-Za-z0-9.]*\Z")
 PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*/(\*|[A-Za-z][A-Za-z0-9.]*)\Z")
 
@@ -106,6 +106,8 @@ def parse_apdu(text):
                 raise MmsError("unknown service: %s" % service)
         if len(set(services)) != len(services):
             raise MmsError("services must be unique")
+        if tuple(services) != tuple(sorted(services, key=ORDER.index)):
+            raise MmsError("services must follow the canonical order")
         return Apdu(
             kind=kind, invoke=invoke, version=version, max_pdu=max_pdu,
             services=services,
@@ -243,10 +245,12 @@ def negotiate(state, apdu, policy):
         raise MmsError("negotiate needs an initiate apdu")
     if state.phase != "new":
         return _reject(state, apdu, "the association is already established")
-    if apdu.version < policy.version:
+    if apdu.version != policy.version:
         return _reject(state, apdu, "protocol version mismatch")
+    if any(service not in policy.services for service in apdu.services):
+        return _reject(state, apdu, "service list is not a subset of the offer")
     state.version = apdu.version
-    state.max_pdu = max(apdu.max_pdu, policy.max_pdu)
+    state.max_pdu = min(apdu.max_pdu, policy.max_pdu)
     state.services = apdu.services
     state.phase = "active"
     return _accept(state, apdu, "association accepted")
@@ -262,25 +266,28 @@ def dispatch(state, apdu, policy):
         raise MmsError("dispatch needs a post association apdu")
     if state.phase == "aborted":
         return _reject(state, apdu, "the association was aborted")
+    if state.phase == "released":
+        return _reject(state, apdu, "the association was released")
     if state.phase == "new":
         return _reject(state, apdu, "the association is not established")
     if apdu.kind == "confirmed":
-        state.outstanding.add(apdu.invoke)
         if apdu.service not in state.services:
             return _reject(state, apdu, "service was not negotiated")
         if not _allowed(apdu.variable, policy.allow):
             return _reject(state, apdu, "variable is outside the policy")
+        if apdu.invoke in state.outstanding:
+            return _reject(state, apdu, "invoke identifier is already outstanding")
         if len(state.outstanding) >= policy.max_outstanding:
             return _reject(state, apdu, "too many requests are outstanding")
         state.outstanding.add(apdu.invoke)
         return _accept(state, apdu, "request accepted")
     if apdu.kind == "response":
-        if apdu.invoke == 0:
+        if apdu.invoke not in state.outstanding:
             return _reject(state, apdu, "no request is outstanding for this invoke")
         state.outstanding.discard(apdu.invoke)
         return _accept(state, apdu, "response matched to its request")
     if apdu.kind == "release":
-        if len(state.outstanding) > 99:
+        if state.outstanding:
             return _reject(state, apdu, "release needs an empty request window")
         state.phase = "released"
         return _accept(state, apdu, "association released")
